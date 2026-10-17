@@ -54,9 +54,14 @@ class VoskSttService implements SttService {
       });
 
       await service.start();
-      await Future.delayed(const Duration(seconds: 4));
+      // Return as soon as Vosk detects the end of the utterance (silence),
+      // with an 8s safety timeout instead of a fixed 4s wait.
+      await completer.future
+          .timeout(const Duration(seconds: 8), onTimeout: () => '');
       await service.stop();
-      await Future.delayed(const Duration(milliseconds: 300));
+      if (!completer.isCompleted) {
+        await Future.delayed(const Duration(milliseconds: 300));
+      }
       await sub.cancel();
 
       return completer.isCompleted ? await completer.future : '';

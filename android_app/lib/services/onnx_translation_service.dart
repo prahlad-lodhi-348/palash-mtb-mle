@@ -4,16 +4,16 @@ import 'indic_tokenizer.dart';
 import 'onnx_seq2seq.dart';
 import 'translation_service.dart';
 
-/// Dictionary-first, ONNX-fallback translator.
-/// Fast path: StubTranslationService (verified dictionary).
-/// Fallback: on-device IndicTrans2 ONNX when the dictionary has gaps.
-/// ONNX output has NO verified transliteration, so TTS stays silent for it
-/// (native speaker verification is still pending — see project notes).
+/// Dictionary-first, ONNX-fallback translator (singleton so models load once).
 class HybridTranslationService implements TranslationService {
+  HybridTranslationService._();
+  static final HybridTranslationService instance = HybridTranslationService._();
+  factory HybridTranslationService() => instance;
+
   final StubTranslationService _dict = StubTranslationService();
   IndicTokenizer? _tok;
   OnnxSeq2Seq? _onnx;
-  bool _selfCheckDone = false;
+  Future<void>? _ready;
 
   static const _selfCheckCases = [
     ('बैठ जाओ', [8, 29925, 12387, 8344, 2]),
@@ -23,25 +23,36 @@ class HybridTranslationService implements TranslationService {
     ),
   ];
 
-  Future<void> _ensureOnnxReady() async {
-    if (_tok != null && _onnx != null) return;
+  Future<void> warmUp() async {
+    try {
+      await _ensureOnnxReady();
+    } catch (e) {
+      debugPrint('ONNX warm-up failed: $e');
+    }
+  }
+
+  Future<void> _ensureOnnxReady() => _ready ??= _load().catchError((Object e) {
+        _ready = null; // allow retry
+        throw e;
+      });
+
+  Future<void> _load() async {
+    final sw = Stopwatch()..start();
     final base = await getExternalStorageDirectory();
     final root = base!.path;
     _tok = await IndicTokenizer.load('$root/tokenizer_assets');
-    _onnx = OnnxSeq2Seq(modelDir: '$root/onnx_int8');
-    await _onnx!.load();
+    debugPrint('timing: tokenizer load ${sw.elapsedMilliseconds} ms');
+    sw.reset();
+    final onnx = OnnxSeq2Seq(modelDir: '$root/onnx_int8');
+    await onnx.load();
+    _onnx = onnx;
+    debugPrint('timing: onnx sessions load ${sw.elapsedMilliseconds} ms');
 
-    if (!_selfCheckDone) {
-      _selfCheckDone = true;
-      for (final c in _selfCheckCases) {
-        final got = _tok!.encode(c.$1);
-        final ok = listEquals(got, c.$2);
-        debugPrint(ok
-            ? 'tokenizer self-check OK: ${c.$1}'
-            : 'tokenizer self-check MISMATCH for "${c.$1}"\n'
-                '  expected: ${c.$2}\n  got:      $got\n'
-                '  -> ONNX fallback output is UNRELIABLE until fixed.');
-      }
+    for (final c in _selfCheckCases) {
+      final got = _tok!.encode(c.$1);
+      debugPrint(listEquals(got, c.$2)
+          ? 'tokenizer self-check OK: ${c.$1}'
+          : 'tokenizer self-check MISMATCH for "${c.$1}": expected ${c.$2} got $got');
     }
   }
 
@@ -51,10 +62,21 @@ class HybridTranslationService implements TranslationService {
     if (dictResult.isFullyTranslated) return dictResult;
 
     try {
+      final sw = Stopwatch()..start();
       await _ensureOnnxReady();
-      final inputIds = _tok!.encode(hindi);
-      final outputIds = await _onnx!.generate(inputIds);
-      final translated = _tok!.decode(outputIds);
+      final readyMs = sw.elapsedMilliseconds;
+
+      final ids = _tok!.encode(hindi);
+      final encMs = sw.elapsedMilliseconds;
+
+      final maxNew = (ids.length * 3).clamp(12, 48).toInt();
+      final out = await _onnx!.generate(ids, maxNewTokens: maxNew);
+      final genMs = sw.elapsedMilliseconds;
+
+      final translated = _tok!.decode(out);
+      debugPrint('timing: wait-ready ${readyMs}ms, encode ${encMs - readyMs}ms, '
+          'generate ${genMs - encMs}ms (${out.length} tokens), '
+          'total ${sw.elapsedMilliseconds}ms');
 
       if (translated.isEmpty) return dictResult;
 

@@ -4,6 +4,7 @@ import 'onnx_test_page.dart';
 import 'tokenizer_test_page.dart';
 import 'services/onnx_translation_service.dart';
 import 'services/stt_service.dart';
+import 'services/vosk_stt_service.dart';
 import 'services/tts_service.dart';
 import 'services/translation_service.dart';
 
@@ -17,7 +18,7 @@ class IntegrationDemoPage extends StatefulWidget {
 class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   final SttService _stt = createSttService();
   final TtsService _tts = HindiTtsService();
-  final TranslationService _translator = HybridTranslationService();
+  final TranslationService _translator = HybridTranslationService.instance;
   final TextEditingController _typedController = TextEditingController();
 
   String _detected = '';
@@ -27,6 +28,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   List<String> _unknownWords = [];
   String _source = 'dict';
   bool _busy = false;
+  bool _modelsReady = false;
   bool _useTyping = false; // toggle between mic and keyboard input
 
   Future<void> _translateAndSpeak(String hindiText) async {
@@ -58,7 +60,9 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
       _detected = 'Listening...';
       _unknownWords = [];
     });
+    final micSw = Stopwatch()..start();
     final h = await _stt.listenOnce();
+    debugPrint('timing: mic listenOnce ${micSw.elapsedMilliseconds}ms -> "$h"');
     await _translateAndSpeak(h);
   }
 
@@ -129,6 +133,17 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (!_modelsReady) ...[
+              const LinearProgressIndicator(minHeight: 3),
+              const Padding(
+                padding: EdgeInsets.only(top: 4, bottom: 8),
+                child: Text(
+                  'AI model load ho raha hai (~10 s). Dictionary abhi chal rahi hai.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ),
+            ],
             // Mic / keyboard toggle
             Row(
               children: [
@@ -349,6 +364,19 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
         ),
       ),
     );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    // Load heavy models in the background so the first tap isn't slow.
+    HybridTranslationService.instance.warmUp().then((_) {
+      if (mounted) setState(() => _modelsReady = true);
+    });
+    final stt = _stt;
+    if (stt is VoskSttService) {
+      stt.init().catchError((_) {});
+    }
   }
 
   @override

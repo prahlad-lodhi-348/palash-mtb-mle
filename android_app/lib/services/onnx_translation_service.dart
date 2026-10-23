@@ -69,10 +69,15 @@ class HybridTranslationService implements TranslationService {
       final ids = _tok!.encode(hindi);
       final encMs = sw.elapsedMilliseconds;
 
-      final maxNew = (ids.length * 3).clamp(12, 48).toInt();
+      final maxNew = (ids.length * 2 + 6).clamp(12, 40).toInt();
       final out = await _onnx!.generate(ids, maxNewTokens: maxNew);
       final genMs = sw.elapsedMilliseconds;
 
+      // No EOS before the token limit = the decoder looped; discard it.
+      if (out.isEmpty || out.last != 2) {
+        debugPrint('ONNX output discarded (no EOS, ${out.length} tokens): "$hindi"');
+        return dictResult;
+      }
       final translated = _tok!.decode(out);
       debugPrint('timing: wait-ready ${readyMs}ms, encode ${encMs - readyMs}ms, '
           'generate ${genMs - encMs}ms (${out.length} tokens), '

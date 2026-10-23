@@ -81,8 +81,21 @@ class OnnxSeq2Seq {
         // Greedy: argmax over the vocab logits of this step.
         final logits = await outs['logits']!.asFlattenedList();
         var best = 0;
+        // Block repeating any 3-gram so greedy decoding cannot loop.
+        final banned = <int>{};
+        if (generated.length >= 2) {
+          final a = generated[generated.length - 2];
+          final b = generated[generated.length - 1];
+          for (var j = 0; j + 2 < generated.length; j++) {
+            if (generated[j] == a && generated[j + 1] == b) {
+              banned.add(generated[j + 2]);
+            }
+          }
+          banned.remove(eosId);
+        }
         var bestV = double.negativeInfinity;
         for (var i = 0; i < logits.length; i++) {
+          if (banned.contains(i)) continue;
           final v = (logits[i] as num).toDouble();
           if (v > bestV) {
             bestV = v;

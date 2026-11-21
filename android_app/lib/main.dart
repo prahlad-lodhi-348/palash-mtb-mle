@@ -1,7 +1,11 @@
+import 'dart:async';
+import 'services/onnx_translation_service.dart';
 import 'package:flutter/material.dart';
 import 'integration_demo_page.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  unawaited(HybridTranslationService.instance.warmUp());
   runApp(const PalashApp());
 }
 

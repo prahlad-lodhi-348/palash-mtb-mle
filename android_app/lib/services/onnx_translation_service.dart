@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
-import 'package:path_provider/path_provider.dart';
 import 'indic_tokenizer.dart';
+import 'model_manager.dart';
 import 'onnx_seq2seq.dart';
 import 'translation_service.dart';
 
@@ -14,6 +14,7 @@ class HybridTranslationService implements TranslationService {
   IndicTokenizer? _tok;
   OnnxSeq2Seq? _onnx;
   Future<void>? _ready;
+  Future<void>? _warm;
 
   static const _selfCheckCases = [
     ('बैठ जाओ', [8, 29925, 12387, 8344, 2]),
@@ -23,23 +24,39 @@ class HybridTranslationService implements TranslationService {
     ),
   ];
 
-  Future<void> warmUp() async {
+  /// Download (if needed) and load the models. Safe to call many times.
+  Future<void> warmUp() => _warm ??= _doWarmUp().then((ok) {
+        if (!ok) _warm = null; // allow Retry
+      });
+
+  Future<bool> _doWarmUp() async {
+    final mm = ModelManager.instance;
     try {
-      await _ensureOnnxReady();
+      await mm.ensure();
     } catch (e) {
-      debugPrint('ONNX warm-up failed: $e');
+      debugPrint('model download failed: $e');
+      return false; // ModelManager already published the error state
+    }
+    try {
+      mm.setLoading();
+      await _ensureOnnxReady();
+      mm.setReady();
+      return true;
+    } catch (e) {
+      debugPrint('model load failed: $e');
+      mm.setError('$e');
+      return false;
     }
   }
 
   Future<void> _ensureOnnxReady() => _ready ??= _load().catchError((Object e) {
-        _ready = null; // allow retry
+        _ready = null;
         throw e;
       });
 
   Future<void> _load() async {
     final sw = Stopwatch()..start();
-    final base = await getExternalStorageDirectory();
-    final root = base!.path;
+    final root = await ModelManager.instance.rootDir();
     _tok = await IndicTokenizer.load('$root/tokenizer_assets');
     debugPrint('timing: tokenizer load ${sw.elapsedMilliseconds} ms');
     sw.reset();
@@ -60,6 +77,8 @@ class HybridTranslationService implements TranslationService {
   Future<TranslationResult> translateHindiToSanthali(String hindi) async {
     final dictResult = await _dict.translateHindiToSanthali(hindi);
     if (dictResult.isFullyTranslated) return dictResult;
+    // Models still downloading: dictionary-only answer, no waiting.
+    if (!ModelManager.instance.isComplete) return dictResult;
 
     try {
       final sw = Stopwatch()..start();
@@ -78,6 +97,7 @@ class HybridTranslationService implements TranslationService {
         debugPrint('ONNX output discarded (no EOS, ${out.length} tokens): "$hindi"');
         return dictResult;
       }
+
       final translated = _tok!.decode(out);
       debugPrint('timing: wait-ready ${readyMs}ms, encode ${encMs - readyMs}ms, '
           'generate ${genMs - encMs}ms (${out.length} tokens), '

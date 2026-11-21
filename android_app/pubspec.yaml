@@ -18,6 +18,7 @@ dependencies:
   vosk_flutter: ^0.3.48
   flutter_tts: ^4.2.5
   flutter_onnxruntime: ^1.8.5
+  record: ^6.2.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

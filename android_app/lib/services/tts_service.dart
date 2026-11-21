@@ -60,6 +60,11 @@ class HindiTtsService implements TtsService {
   Future<void> stop() async {
     await _flutterTts.stop();
   }
+
+  Future<void> setRate(double rate) async {
+    await _ensureInitialized();
+    await _flutterTts.setSpeechRate(rate);
+  }
 }
 
 String olChikiToDevanagari(String text) {

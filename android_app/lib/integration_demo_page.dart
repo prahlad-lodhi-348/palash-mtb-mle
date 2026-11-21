@@ -1,16 +1,21 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'i18n.dart';
 import 'onnx_test_page.dart';
 import 'tokenizer_test_page.dart';
+import 'services/model_manager.dart';
 import 'services/onnx_translation_service.dart';
 import 'services/tts_service.dart';
 import 'services/vosk_stt_service.dart';
+import 'widgets/model_status_banner.dart';
 
 class _Segment {
   final String hindi;
-  final int epoch; // speech generation this sentence belongs to
+  int epoch; // speech generation this sentence belongs to
+  final Stopwatch clock = Stopwatch()..start(); // time since it was heard
   String santhali = '';
   String transliteration = '';
+  String devanagari = '';
   String source = 'dict';
   bool pending = true;
   _Segment(this.hindi, this.epoch);
@@ -26,6 +31,8 @@ class IntegrationDemoPage extends StatefulWidget {
 class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   /// false = only dictionary-verified sentences are spoken aloud.
   static const _speakAiOutput = true;
+  static const _maxSpeechBacklog = 2;
+  static const _maxCards = 40;
 
   final _stt = VoskSttService(
       modelAssetPath: 'assets/models/vosk-model-small-hi-0.22.zip');
@@ -33,36 +40,48 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   final _translator = HybridTranslationService.instance;
   final _typed = TextEditingController();
   final _segments = <_Segment>[]; // newest first
+  final _partial = ValueNotifier<String>('');
 
-  String _partial = '';
-  bool _modelsReady = false;
   bool _listening = false;
   bool _starting = false;
   bool _paused = false;
   bool _speaking = false;
   bool _autoSpeak = true;
+  bool _earphoneMode = false; // mic stays open while the phone speaks
+  double _speechRate = 0.5; // 0.4 slow, 0.5 normal, 0.65 fast
   int _speechEpoch = 0; // bumped on Pause/Stop to drop queued speech
 
-  // Translation and speech each run one-at-a-time, in order.
+  DateTime _ignoreUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastSpokenAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String _lastSpoken = '';
+
   Future<void> _translateQueue = Future.value();
-  Future<void> _speakQueue = Future.value();
+  final _speechList = <_Segment>[];
+  bool _speechRunning = false;
+
+  /// Voice and typing unlock when the model is ready, or if its setup
+  /// failed (then only the dictionary works).
+  bool get _inputReady {
+    final s = ModelManager.instance.state.value.status;
+    return s == ModelStatus.ready || s == ModelStatus.error;
+  }
 
   @override
   void initState() {
     super.initState();
-    // Load heavy models in the background so the first tap isn't slow.
-    HybridTranslationService.instance.warmUp().whenComplete(() {
-      if (mounted) setState(() => _modelsReady = true);
-    });
+    loadSavedLanguage();
+    HybridTranslationService.instance.warmUp(); // download + load in background
     _stt.init().catchError((_) {});
   }
 
   @override
   void dispose() {
     _speechEpoch++;
+    _speechList.clear();
     _tts.stop();
     _stt.stopContinuous();
     _typed.dispose();
+    _partial.dispose();
     super.dispose();
   }
 
@@ -71,8 +90,39 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
   }
 
+  // ------------------------------------------------ echo guard (speaker mode)
+
+  bool get _inEchoWindow =>
+      _speaking || DateTime.now().isBefore(_ignoreUntil);
+
+  static String _squash(String t) =>
+      t.replaceAll(RegExp(r'[\s,.?!।;:\-]'), '');
+
+  /// Dice coefficient on character bigrams, 0..1.
+  static double _similarity(String a, String b) {
+    final x = _squash(a), y = _squash(b);
+    if (x.length < 2 || y.length < 2) return 0;
+    final grams = <String, int>{};
+    for (var i = 0; i < x.length - 1; i++) {
+      grams.update(x.substring(i, i + 2), (v) => v + 1, ifAbsent: () => 1);
+    }
+    var hit = 0;
+    for (var i = 0; i < y.length - 1; i++) {
+      final g = y.substring(i, i + 2);
+      final c = grams[g] ?? 0;
+      if (c > 0) {
+        hit++;
+        grams[g] = c - 1;
+      }
+    }
+    return 2 * hit / ((x.length - 1) + (y.length - 1));
+  }
+
+  // ------------------------------------------------------- mic controls
+
   Future<void> _silence() async {
     _speechEpoch++;
+    _speechList.clear();
     try {
       await _tts.stop();
     } catch (_) {}
@@ -83,26 +133,29 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     if (_listening) {
       await _silence();
       await _stt.stopContinuous();
+      _partial.value = '';
       if (mounted) {
         setState(() {
           _listening = false;
           _paused = false;
-          _partial = '';
         });
       }
       return;
     }
+    if (!_inputReady) return;
     setState(() => _starting = true);
     try {
       await _stt.startContinuous(
         onFinal: _onFinal,
         onPartial: (t) {
-          if (mounted && !_paused) setState(() => _partial = t);
+          if (mounted && !_paused && (_earphoneMode || !_inEchoWindow)) {
+            _partial.value = t;
+          }
         },
       );
       if (mounted) setState(() => _listening = true);
     } catch (e) {
-      _snack('Mic start nahi hua: $e');
+      _snack(tr('mic_failed', {'e': '$e'}));
     } finally {
       if (mounted) setState(() => _starting = false);
     }
@@ -112,25 +165,39 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     if (!_listening) return;
     if (_paused) {
       setState(() => _paused = false);
-      if (!_speaking) await _stt.resume();
+      if (!_speaking || _earphoneMode) await _stt.resume();
     } else {
-      setState(() {
-        _paused = true;
-        _partial = '';
-      });
+      _partial.value = '';
+      setState(() => _paused = true);
       await _silence(); // stop voice and drop anything still queued
       await _stt.pause();
     }
   }
 
+  // ---------------------------------------------- sentences -> translate
+
   void _onFinal(String text) {
     if (_paused) return;
+    if (!_earphoneMode) {
+      if (_inEchoWindow) {
+        debugPrint('mic: ignored while/just after speaking: "$text"');
+        return;
+      }
+      final recent = DateTime.now().difference(_lastSpokenAt) <
+          const Duration(seconds: 6);
+      if (recent &&
+          _lastSpoken.isNotEmpty &&
+          _similarity(text, _lastSpoken) >= 0.5) {
+        debugPrint('mic: dropped echo of own voice: "$text"');
+        return;
+      }
+    }
     _addSegment(text);
   }
 
   void _submitTyped() {
     final text = _typed.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || !_inputReady) return;
     _typed.clear();
     _addSegment(text);
   }
@@ -138,25 +205,31 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   void _addSegment(String text) {
     if (!mounted) return;
     final seg = _Segment(text, _speechEpoch);
+    _partial.value = '';
     setState(() {
       _segments.insert(0, seg);
-      _partial = '';
+      if (_segments.length > _maxCards) {
+        _segments.removeRange(_maxCards, _segments.length);
+      }
     });
     _translateQueue = _translateQueue.then((_) => _translate(seg));
   }
 
   Future<void> _translate(_Segment seg) async {
-    final sw = Stopwatch()..start();
     try {
       final r = await _translator.translateHindiToSanthali(seg.hindi);
       seg.santhali = r.translated;
       seg.transliteration = r.transliteration;
       seg.source = r.source;
-      debugPrint('timing: segment translate ${sw.elapsedMilliseconds}ms '
-          '(${r.source}) "${seg.hindi}"');
+      seg.devanagari = r.translated.isEmpty
+          ? ''
+          : translationSpeechText(r.translated,
+              transliteration: r.transliteration);
+      debugPrint('timing: card ready ${seg.clock.elapsedMilliseconds}ms after '
+          'heard (${r.source}) "${seg.hindi}"');
       final speakable = _speakAiOutput || r.source == 'dict';
       if (_autoSpeak && speakable && r.translated.isNotEmpty) {
-        _speakQueue = _speakQueue.then((_) => _speak(seg));
+        _enqueueSpeech(seg);
       }
     } catch (e) {
       debugPrint('segment translate failed: $e');
@@ -165,22 +238,63 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     if (mounted) setState(() {});
   }
 
-  Future<void> _speak(_Segment seg, {bool force = false}) async {
+  // ------------------------------------------------------------- speech
+
+  void _enqueueSpeech(_Segment seg) {
+    _speechList.add(seg);
+    while (_speechList.length > _maxSpeechBacklog) {
+      final dropped = _speechList.removeAt(0);
+      debugPrint('speech: skipped older sentence (backlog): "${dropped.hindi}"');
+    }
+    if (!_speechRunning) _speechLoop();
+  }
+
+  Future<void> _speechLoop() async {
+    _speechRunning = true;
+    try {
+      while (_speechList.isNotEmpty) {
+        final seg = _speechList.removeAt(0);
+        await _speak(seg);
+      }
+    } finally {
+      _speechRunning = false;
+    }
+  }
+
+  Future<void> _speak(_Segment seg) async {
     if (seg.santhali.isEmpty) return;
-    if (!force && seg.epoch != _speechEpoch) return; // paused/stopped since
+    if (seg.epoch != _speechEpoch) return; // paused/stopped since
     _speaking = true;
     if (mounted) setState(() {});
     try {
-      await _stt.pause(); // don't let the mic hear the phone speaking
+      _lastSpoken = translationSpeechText(seg.santhali,
+          transliteration: seg.transliteration);
+      // Speaker mode: the mic would hear the phone, so mute it meanwhile.
+      if (!_earphoneMode) await _stt.pause();
+      final backlog = _speechList.isNotEmpty;
+      final rate = (backlog && _speechRate < 0.65) ? 0.65 : _speechRate;
+      await _tts.setRate(rate);
+      debugPrint('timing: speech start ${seg.clock.elapsedMilliseconds}ms after '
+          'heard${backlog ? " (backlog, fast)" : ""}');
       await _tts.speakTranslation(seg.santhali,
           transliteration: seg.transliteration);
     } catch (e) {
       debugPrint('speak failed: $e');
     } finally {
       _speaking = false;
-      if (!_paused) await _stt.resume();
+      _lastSpokenAt = DateTime.now();
+      if (!_earphoneMode) {
+        _ignoreUntil = _lastSpokenAt.add(const Duration(milliseconds: 400));
+        await Future.delayed(const Duration(milliseconds: 250)); // tail
+        if (!_paused) await _stt.resume();
+      }
       if (mounted) setState(() {});
     }
+  }
+
+  void _replay(_Segment seg) {
+    seg.epoch = _speechEpoch;
+    _enqueueSpeech(seg);
   }
 
   // ---------------------------------------------------------------- UI
@@ -190,7 +304,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     final edited = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Hindi text theek karein'),
+        title: Text(tr('edit_title')),
         content: TextField(
           controller: c,
           autofocus: true,
@@ -199,10 +313,10 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              onPressed: () => Navigator.pop(ctx), child: Text(tr('cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(ctx, c.text.trim()),
-              child: const Text('Translate')),
+              child: Text(tr('translate'))),
         ],
       ),
     );
@@ -210,6 +324,79 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     if (edited != null && edited.isNotEmpty && edited != current) {
       _addSegment(edited);
     }
+  }
+
+  void _openSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                value: _earphoneMode,
+                onChanged: (v) {
+                  setState(() => _earphoneMode = v);
+                  setSheet(() {});
+                },
+                title: Text(tr('set_earphone')),
+                subtitle: Text(tr('set_earphone_sub')),
+              ),
+              SwitchListTile(
+                value: _autoSpeak,
+                onChanged: (v) {
+                  setState(() => _autoSpeak = v);
+                  if (!v) _silence();
+                  setSheet(() {});
+                },
+                title: Text(tr('set_autospeak')),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Text(tr('set_speed')),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: SegmentedButton<double>(
+                  segments: [
+                    ButtonSegment(value: 0.4, label: Text(tr('speed_slow'))),
+                    ButtonSegment(value: 0.5, label: Text(tr('speed_normal'))),
+                    ButtonSegment(value: 0.65, label: Text(tr('speed_fast'))),
+                  ],
+                  selected: {_speechRate},
+                  onSelectionChanged: (v) {
+                    setState(() => _speechRate = v.first);
+                    setSheet(() {});
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Text(tr('set_language')),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'en', label: Text('English')),
+                    ButtonSegment(value: 'hi', label: Text('हिंदी')),
+                  ],
+                  selected: {appLang.value},
+                  onSelectionChanged: (v) {
+                    setLanguage(v.first);
+                    setSheet(() {});
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _strip(String text, Color bg, Color fg) => Container(
@@ -222,14 +409,17 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   Widget _statusStrip() {
     if (_paused) {
       return _strip(
-          '⏸ Pause: mic band hai', Colors.grey.shade300, Colors.black87);
+          tr('paused_strip'), Colors.grey.shade300, Colors.black87);
     }
     if (_speaking) {
-      return _strip('🔊 Translation bol raha hai...', Colors.teal.shade50,
+      return _strip(
+          tr(_earphoneMode ? 'speaking_strip_mic' : 'speaking_strip'),
+          Colors.teal.shade50,
           Colors.teal.shade900);
     }
-    if (_partial.isNotEmpty) {
-      return _strip(_partial, Colors.blue.shade50, Colors.blue.shade900);
+    final p = _partial.value;
+    if (p.isNotEmpty) {
+      return _strip(p, Colors.blue.shade50, Colors.blue.shade900);
     }
     return const SizedBox.shrink();
   }
@@ -270,30 +460,37 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                               fontWeight: FontWeight.bold,
                               fontFamily: 'NotoSansOlChiki'),
                         ),
-                        if (s.transliteration.isNotEmpty)
-                          Text('(${s.transliteration})',
+                        if (s.santhali.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(tr('read_aloud'),
                               style: TextStyle(
-                                  fontSize: 13, color: Colors.grey.shade600)),
-                        const SizedBox(height: 4),
-                        if (s.santhali.isNotEmpty)
+                                  fontSize: 11, color: Colors.grey.shade600)),
+                          Text(
+                            s.devanagari,
+                            style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF00695C)),
+                          ),
+                          const SizedBox(height: 4),
                           s.source == 'onnx'
-                              ? Text('AI translation — verify nahi hai',
+                              ? Text(tr('badge_ai'),
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.amber.shade900))
-                              : Text('✓ Dictionary',
+                              : Text(tr('badge_dict'),
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.green.shade800)),
+                        ],
                       ],
                     ),
                   ),
                   if (s.santhali.isNotEmpty)
                     IconButton(
-                      tooltip: 'Dobara sunein',
+                      tooltip: tr('replay'),
                       icon: const Icon(Icons.volume_up, color: Colors.teal),
-                      onPressed: () => _speakQueue =
-                          _speakQueue.then((_) => _speak(s, force: true)),
+                      onPressed: () => _replay(s),
                     ),
                 ],
               ),
@@ -303,7 +500,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     );
   }
 
-  Widget _bottomPanel() {
+  Widget _bottomPanel(bool ready) {
     return Material(
       elevation: 8,
       child: SafeArea(
@@ -318,10 +515,11 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                   Expanded(
                     child: TextField(
                       controller: _typed,
+                      enabled: ready,
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => _submitTyped(),
                       decoration: InputDecoration(
-                        hintText: 'Ya yahan Hindi mein type karein...',
+                        hintText: tr('hint'),
                         isDense: true,
                         contentPadding: const EdgeInsets.symmetric(
                             horizontal: 16, vertical: 12),
@@ -332,7 +530,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                   ),
                   const SizedBox(width: 8),
                   IconButton.filled(
-                    onPressed: _submitTyped,
+                    onPressed: ready ? _submitTyped : null,
                     icon: const Icon(Icons.send),
                   ),
                 ],
@@ -353,26 +551,30 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                           disabledForegroundColor: Colors.grey,
                         ),
                         icon: Icon(_paused ? Icons.play_arrow : Icons.pause),
-                        label: Text(_paused ? 'Resume' : 'Pause'),
+                        label: Text(tr(_paused ? 'resume' : 'pause')),
                       ),
                     ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    flex: 1,
                     child: SizedBox(
                       height: 52,
                       child: FilledButton.icon(
-                        onPressed: _starting ? null : _toggleListening,
+                        onPressed:
+                            (_starting || !ready) ? null : _toggleListening,
                         style: FilledButton.styleFrom(
                           backgroundColor:
                               _listening ? Colors.red : Colors.teal,
                           foregroundColor: Colors.white,
+                          disabledBackgroundColor: Colors.grey.shade300,
+                          disabledForegroundColor: Colors.grey,
                         ),
                         icon: Icon(_listening ? Icons.stop : Icons.mic),
-                        label: Text(_starting
-                            ? 'Starting...'
-                            : (_listening ? 'Stop' : 'Start listening')),
+                        label: Text(!ready
+                            ? tr('preparing')
+                            : _starting
+                                ? tr('starting')
+                                : tr(_listening ? 'stop' : 'start')),
                       ),
                     ),
                   ),
@@ -385,77 +587,91 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     );
   }
 
+  Widget _body(bool ready) {
+    if (_segments.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            !ready
+                ? tr('empty_wait')
+                : tr(_listening ? 'empty_listening' : 'empty_idle'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.grey),
+          ),
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.all(12),
+      itemCount: _segments.length,
+      itemBuilder: (_, i) => _card(_segments[i]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('PALASH'),
-        backgroundColor: Colors.teal,
-        foregroundColor: Colors.white,
-        actions: [
-          IconButton(
-            tooltip: _autoSpeak ? 'Auto-speak ON' : 'Auto-speak OFF',
-            icon: Icon(_autoSpeak ? Icons.volume_up : Icons.volume_off),
-            onPressed: () {
-              setState(() => _autoSpeak = !_autoSpeak);
-              if (!_autoSpeak) _silence();
-            },
-          ),
-          IconButton(
-            tooltip: 'Clear',
-            icon: const Icon(Icons.delete_outline),
-            onPressed: () => setState(() => _segments.clear()),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (v) {
-              final page = v == 'onnx'
-                  ? const OnnxTestPage()
-                  : const TokenizerTestPage();
-              Navigator.push(
-                  context, MaterialPageRoute(builder: (_) => page));
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'onnx', child: Text('ONNX test')),
-              PopupMenuItem(value: 'tok', child: Text('Tokenizer test')),
-            ],
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          if (!_modelsReady) ...[
-            const LinearProgressIndicator(minHeight: 3),
-            const Padding(
-              padding: EdgeInsets.all(6),
-              child: Text(
-                'AI model load ho raha hai (~10 s). Dictionary abhi chal rahi hai.',
-                style: TextStyle(fontSize: 12, color: Colors.grey),
-              ),
+    return ValueListenableBuilder<String>(
+      valueListenable: appLang,
+      builder: (context, _, __) => Scaffold(
+        appBar: AppBar(
+          title: const Text('PALASH'),
+          backgroundColor: Colors.teal,
+          foregroundColor: Colors.white,
+          actions: [
+            IconButton(
+              tooltip:
+                  tr(_autoSpeak ? 'tip_autospeak_on' : 'tip_autospeak_off'),
+              icon: Icon(_autoSpeak ? Icons.volume_up : Icons.volume_off),
+              onPressed: () {
+                setState(() => _autoSpeak = !_autoSpeak);
+                if (!_autoSpeak) _silence();
+              },
+            ),
+            IconButton(
+              tooltip: tr('tip_settings'),
+              icon: Icon(_earphoneMode ? Icons.headphones : Icons.tune),
+              onPressed: _openSettings,
+            ),
+            PopupMenuButton<String>(
+              onSelected: (v) {
+                if (v == 'clear') {
+                  setState(() => _segments.clear());
+                  return;
+                }
+                final page = v == 'onnx'
+                    ? const OnnxTestPage()
+                    : const TokenizerTestPage();
+                Navigator.push(
+                    context, MaterialPageRoute(builder: (_) => page));
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(value: 'clear', child: Text(tr('menu_clear'))),
+                const PopupMenuItem(value: 'onnx', child: Text('ONNX test')),
+                const PopupMenuItem(
+                    value: 'tok', child: Text('Tokenizer test')),
+              ],
             ),
           ],
-          _statusStrip(),
-          Expanded(
-            child: _segments.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(
-                        _listening
-                            ? 'Boliye... har sentence apne aap translate hokar bolega'
-                            : 'Start listening dabaiye aur Hindi mein boliye,\nya neeche type kariye.',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: Colors.grey),
-                      ),
-                    ),
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.all(12),
-                    itemCount: _segments.length,
-                    itemBuilder: (_, i) => _card(_segments[i]),
-                  ),
-          ),
-          _bottomPanel(),
-        ],
+        ),
+        body: ValueListenableBuilder<ModelState>(
+          valueListenable: ModelManager.instance.state,
+          builder: (context, st, _) {
+            final ready = st.status == ModelStatus.ready ||
+                st.status == ModelStatus.error;
+            return Column(
+              children: [
+                const ModelStatusBanner(),
+                ValueListenableBuilder<String>(
+                  valueListenable: _partial,
+                  builder: (_, __, ___) => _statusStrip(),
+                ),
+                Expanded(child: _body(ready)),
+                _bottomPanel(ready),
+              ],
+            );
+          },
+        ),
       ),
     );
   }

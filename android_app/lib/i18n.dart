@@ -1,0 +1,125 @@
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+
+/// 'en' or 'hi'. Starts as the phone's language, then remembers the choice.
+final ValueNotifier<String> appLang = ValueNotifier<String>(
+    ui.PlatformDispatcher.instance.locale.languageCode == 'hi' ? 'hi' : 'en');
+
+String tr(String key, [Map<String, String> args = const {}]) {
+  final table = appLang.value == 'hi' ? _hi : _en;
+  var text = table[key] ?? _en[key] ?? key;
+  args.forEach((k, v) => text = text.replaceAll('{$k}', v));
+  return text;
+}
+
+Future<File> _langFile() async =>
+    File('${(await getApplicationSupportDirectory()).path}/lang.txt');
+
+Future<void> loadSavedLanguage() async {
+  try {
+    final f = await _langFile();
+    if (await f.exists()) {
+      final v = (await f.readAsString()).trim();
+      if (v == 'en' || v == 'hi') appLang.value = v;
+    }
+  } catch (_) {}
+}
+
+Future<void> setLanguage(String code) async {
+  appLang.value = code;
+  try {
+    await (await _langFile()).writeAsString(code);
+  } catch (_) {}
+}
+
+const Map<String, String> _en = {
+  'hint': 'Or type Hindi text here…',
+  'start': 'Start',
+  'stop': 'Stop',
+  'pause': 'Pause',
+  'resume': 'Resume',
+  'starting': 'Starting…',
+  'preparing': 'Preparing…',
+  'empty_idle': 'Tap Start and speak in Hindi,\nor type below.',
+  'empty_listening':
+      'Listening… every sentence is translated and spoken automatically.',
+  'empty_wait':
+      'Please wait while the translation model is being prepared.\nVoice and typing will be available shortly.',
+  'paused_strip': '⏸ Paused: microphone is off',
+  'speaking_strip': '🔊 Speaking the translation…',
+  'speaking_strip_mic': '🔊 Speaking the translation (microphone is on)',
+  'edit_title': 'Correct the Hindi text',
+  'cancel': 'Cancel',
+  'translate': 'Translate',
+  'read_aloud': 'Read aloud in Hindi script:',
+  'badge_ai': 'AI translation, not verified',
+  'badge_dict': '✓ Dictionary',
+  'replay': 'Play again',
+  'tip_autospeak_on': 'Auto-speak is on',
+  'tip_autospeak_off': 'Auto-speak is off',
+  'tip_settings': 'Settings',
+  'mic_failed': 'Could not start the microphone: {e}',
+  'set_earphone': 'Earphone mode',
+  'set_earphone_sub':
+      'Turn on when the audio plays through earphones or a Bluetooth speaker. The microphone stays on while it speaks.',
+  'set_autospeak': 'Speak translations automatically',
+  'set_speed': 'Speaking speed',
+  'speed_slow': 'Slow',
+  'speed_normal': 'Normal',
+  'speed_fast': 'Fast',
+  'set_language': 'Language',
+  'menu_clear': 'Clear all',
+  'banner_download':
+      'Downloading the offline translation model: {done} / {total} MB ({pct}%). Please stay on Wi-Fi. This happens only once.',
+  'banner_loading': 'Preparing the translation engine…',
+  'banner_error':
+      'Model setup failed. Check your internet connection and tap Retry.',
+  'retry': 'Retry',
+};
+
+const Map<String, String> _hi = {
+  'hint': 'या यहाँ हिंदी में टाइप करें…',
+  'start': 'शुरू करें',
+  'stop': 'बंद करें',
+  'pause': 'विराम',
+  'resume': 'जारी रखें',
+  'starting': 'शुरू हो रहा है…',
+  'preparing': 'तैयार हो रहा है…',
+  'empty_idle': '"शुरू करें" दबाएँ और हिंदी में बोलें,\nया नीचे टाइप करें।',
+  'empty_listening':
+      'सुन रहा है… हर वाक्य अपने आप अनुवादित होकर बोला जाएगा।',
+  'empty_wait':
+      'कृपया प्रतीक्षा करें, अनुवाद मॉडल तैयार हो रहा है।\nबोलना और टाइप करना जल्द ही उपलब्ध होगा।',
+  'paused_strip': '⏸ विराम: माइक बंद है',
+  'speaking_strip': '🔊 अनुवाद बोल रहा है…',
+  'speaking_strip_mic': '🔊 अनुवाद बोल रहा है (माइक चालू है)',
+  'edit_title': 'हिंदी पाठ सुधारें',
+  'cancel': 'रद्द करें',
+  'translate': 'अनुवाद करें',
+  'read_aloud': 'हिंदी लिपि में पढ़कर बोलें:',
+  'badge_ai': 'AI अनुवाद, सत्यापित नहीं',
+  'badge_dict': '✓ शब्दकोश',
+  'replay': 'फिर से सुनें',
+  'tip_autospeak_on': 'अपने आप बोलना चालू है',
+  'tip_autospeak_off': 'अपने आप बोलना बंद है',
+  'tip_settings': 'सेटिंग्स',
+  'mic_failed': 'माइक चालू नहीं हो सका: {e}',
+  'set_earphone': 'ईयरफ़ोन मोड',
+  'set_earphone_sub':
+      'आवाज़ ईयरफ़ोन या ब्लूटूथ स्पीकर से आए तो चालू करें। बोलते समय भी माइक चालू रहता है।',
+  'set_autospeak': 'अनुवाद अपने आप बोलें',
+  'set_speed': 'बोलने की गति',
+  'speed_slow': 'धीमी',
+  'speed_normal': 'सामान्य',
+  'speed_fast': 'तेज़',
+  'set_language': 'भाषा',
+  'menu_clear': 'सब साफ़ करें',
+  'banner_download':
+      'ऑफ़लाइन अनुवाद मॉडल डाउनलोड हो रहा है: {done} / {total} MB ({pct}%)। कृपया Wi-Fi पर रहें। यह केवल एक बार होगा।',
+  'banner_loading': 'अनुवाद इंजन तैयार हो रहा है…',
+  'banner_error':
+      'मॉडल सेटअप नहीं हो सका। इंटरनेट जाँचें और पुनः प्रयास दबाएँ।',
+  'retry': 'पुनः प्रयास',
+};

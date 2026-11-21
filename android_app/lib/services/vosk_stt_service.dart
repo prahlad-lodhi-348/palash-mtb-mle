@@ -1,8 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
 import 'package:vosk_flutter/vosk_flutter.dart';
 import 'stt_service.dart';
+
+/// true  = own mic capture (echo cancel + noise suppression + auto gain,
+///         "voice communication" source) feeding Vosk directly.
+/// false = old Vosk SpeechService capture (fallback / A-B test).
+const bool kUseOwnCapture = false;
 
 Future<bool> requestMicPermission() async {
   final status = await Permission.microphone.request();
@@ -17,12 +24,20 @@ class VoskSttService implements SttService {
 
   // Static on purpose: the native plugin allows only ONE SpeechService per
   // process, and every page rebuild creates a new VoskSttService object.
+  static Recognizer? _recognizer;
   static SpeechService? _speechService;
   static Future<void>? _initFuture;
   static bool _busy = false;
   static bool _continuous = false;
   static StreamSubscription<String>? _resultSub;
   static StreamSubscription<String>? _partialSub;
+
+  // own-capture state
+  static final AudioRecorder _rec = AudioRecorder();
+  static StreamSubscription<Uint8List>? _audioSub;
+  static Future<void> _chain = Future.value();
+  static bool _muted = false;
+  static int _pending = 0;
 
   bool get isContinuous => _continuous;
 
@@ -39,6 +54,7 @@ class VoskSttService implements SttService {
     final model = await vosk.createModel(modelPath);
     final recognizer =
         await vosk.createRecognizer(model: model, sampleRate: sampleRate);
+    _recognizer = recognizer;
     _speechService = await vosk.initSpeechService(recognizer);
   }
 
@@ -59,8 +75,6 @@ class VoskSttService implements SttService {
       });
 
       await service.start();
-      // Return as soon as Vosk detects the end of the utterance (silence),
-      // with an 8s safety timeout instead of a fixed wait.
       await completer.future
           .timeout(const Duration(seconds: 8), onTimeout: () => '');
       await service.stop();
@@ -86,6 +100,10 @@ class VoskSttService implements SttService {
     if (!mic.isGranted) throw Exception('Microphone permission denied');
     await init();
 
+    if (kUseOwnCapture) {
+      await _startOwnCapture(onFinal, onPartial);
+      return;
+    }
     final service = _speechService!;
     await _cancelSubs();
     _resultSub = service.onResult().listen((json) {
@@ -99,9 +117,62 @@ class VoskSttService implements SttService {
     _continuous = true;
   }
 
+  Future<void> _startOwnCapture(
+    void Function(String text) onFinal,
+    void Function(String text)? onPartial,
+  ) async {
+    final r = _recognizer!;
+    await r.reset();
+    _muted = false;
+    _pending = 0;
+    final stream = await _rec.startStream(RecordConfig(
+      encoder: AudioEncoder.pcm16bits,
+      sampleRate: sampleRate,
+      numChannels: 1,
+      autoGain: true,
+      echoCancel: true,
+      noiseSuppress: true,
+      androidConfig: const AndroidRecordConfig(
+          audioSource: AndroidAudioSource.voiceCommunication),
+    ));
+    _continuous = true;
+    _audioSub = stream.listen((chunk) {
+      if (_muted || !_continuous || _pending > 12) return; // drop, don't queue up
+      _pending++;
+      _chain = _chain.then((_) async {
+        try {
+          if (_muted || !_continuous) return;
+          final end = await r.acceptWaveformBytes(chunk);
+          if (end) {
+            final t = _extractText(await r.getResult());
+            if (t.isNotEmpty) onFinal(t);
+          } else {
+            final p = _extractPartial(await r.getPartialResult());
+            if (p.isNotEmpty) onPartial?.call(p);
+          }
+        } catch (_) {
+        } finally {
+          _pending--;
+        }
+      });
+    });
+  }
+
   Future<void> stopContinuous() async {
     if (!_continuous) return;
     _continuous = false;
+    if (kUseOwnCapture) {
+      await _audioSub?.cancel();
+      _audioSub = null;
+      try {
+        await _rec.stop();
+      } catch (_) {}
+      try {
+        await _chain;
+        await _recognizer?.reset();
+      } catch (_) {}
+      return;
+    }
     try {
       await _speechService?.stop();
     } catch (_) {}
@@ -111,6 +182,15 @@ class VoskSttService implements SttService {
   /// Mute the mic (while the phone is speaking, or when the user pauses).
   Future<void> pause() async {
     if (!_continuous) return;
+    if (kUseOwnCapture) {
+      _muted = true; // chunks are dropped; also forget half-heard speech
+      _chain = _chain.then((_) async {
+        try {
+          await _recognizer?.reset();
+        } catch (_) {}
+      });
+      return;
+    }
     try {
       await _speechService?.setPause(paused: true);
     } catch (_) {}
@@ -118,6 +198,10 @@ class VoskSttService implements SttService {
 
   Future<void> resume() async {
     if (!_continuous) return;
+    if (kUseOwnCapture) {
+      _muted = false;
+      return;
+    }
     try {
       await _speechService?.setPause(paused: false);
     } catch (_) {}

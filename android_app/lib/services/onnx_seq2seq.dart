@@ -1,9 +1,12 @@
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 
 /// Runs the exported IndicTrans2 ONNX graphs (encoder, decoder_step_initial,
 /// decoder_step_cached) with greedy decoding. Takes token ids in, returns
 /// generated token ids (including the final EOS). Tokenizing is separate.
+///
+/// If the decoder graphs expose `topk_ids` (see nlp_models/add_topk.py), only
+/// 8 ids per step are read back instead of ~122k logits.
 class OnnxSeq2Seq {
   final String modelDir;
   final int numLayers;
@@ -34,6 +37,22 @@ class OnnxSeq2Seq {
     _cachedInputs = _decCached!.inputNames.toSet();
   }
 
+  /// Tokens that would complete an already-seen 3-gram (stops loops).
+  Set<int> _bannedNext(List<int> generated) {
+    final banned = <int>{};
+    if (generated.length >= 2) {
+      final a = generated[generated.length - 2];
+      final b = generated[generated.length - 1];
+      for (var j = 0; j + 2 < generated.length; j++) {
+        if (generated[j] == a && generated[j + 1] == b) {
+          banned.add(generated[j + 2]);
+        }
+      }
+      banned.remove(eosId);
+    }
+    return banned;
+  }
+
   Future<List<int>> generate(
     List<int> inputIds, {
     int maxNewTokens = 60,
@@ -51,21 +70,26 @@ class OnnxSeq2Seq {
         await _enc!.run({'input_ids': idsT, 'attention_mask': maskT});
     final encHidden = encOuts['encoder_hidden_states']!;
     await idsT.dispose();
+    final encMs = sw.elapsedMilliseconds;
 
     final generated = <int>[];
     var lastToken = decoderStartId;
     List<OrtValue>? past;
+    var runMs = 0;
+    var readMs = 0;
+    var usedTopK = false;
 
     try {
       for (var step = 0; step < maxNewTokens; step++) {
-        final decIn = await OrtValue.fromList(
-            Int64List.fromList([lastToken]), [1, 1]);
+        final decIn =
+            await OrtValue.fromList(Int64List.fromList([lastToken]), [1, 1]);
 
         final feed = <String, OrtValue>{
           'decoder_input_ids': decIn,
           'encoder_hidden_states': encHidden,
           'encoder_attention_mask': maskT,
         };
+        final t0 = sw.elapsedMilliseconds;
         Map<String, OrtValue> outs;
         if (past == null) {
           outs = await _decInit!.run(feed);
@@ -77,32 +101,38 @@ class OnnxSeq2Seq {
           outs = await _decCached!.run(feed);
         }
         await decIn.dispose();
+        final t1 = sw.elapsedMilliseconds;
+        runMs += t1 - t0;
 
-        // Greedy: argmax over the vocab logits of this step.
-        final logits = await outs['logits']!.asFlattenedList();
-        var best = 0;
-        // Block repeating any 3-gram so greedy decoding cannot loop.
-        final banned = <int>{};
-        if (generated.length >= 2) {
-          final a = generated[generated.length - 2];
-          final b = generated[generated.length - 1];
-          for (var j = 0; j + 2 < generated.length; j++) {
-            if (generated[j] == a && generated[j + 1] == b) {
-              banned.add(generated[j + 2]);
+        final banned = _bannedNext(generated);
+        int best;
+        final topIds = outs['topk_ids'];
+        if (topIds != null) {
+          usedTopK = true;
+          final ids = (await topIds.asFlattenedList())
+              .map((e) => (e as num).toInt())
+              .toList();
+          best = ids.firstWhere((i) => !banned.contains(i),
+              orElse: () => ids.first);
+          await topIds.dispose();
+          await outs['topk_values']?.dispose();
+          await outs['logits']?.dispose();
+        } else {
+          final logits = await outs['logits']!.asFlattenedList();
+          var bestIdx = 0;
+          var bestV = double.negativeInfinity;
+          for (var i = 0; i < logits.length; i++) {
+            if (banned.contains(i)) continue;
+            final v = (logits[i] as num).toDouble();
+            if (v > bestV) {
+              bestV = v;
+              bestIdx = i;
             }
           }
-          banned.remove(eosId);
+          best = bestIdx;
+          await outs['logits']!.dispose();
         }
-        var bestV = double.negativeInfinity;
-        for (var i = 0; i < logits.length; i++) {
-          if (banned.contains(i)) continue;
-          final v = (logits[i] as num).toDouble();
-          if (v > bestV) {
-            bestV = v;
-            best = i;
-          }
-        }
-        await outs['logits']!.dispose();
+        readMs += sw.elapsedMilliseconds - t1;
 
         // Initial graph names its cache outputs past_N, cached graph past_out_N.
         final prefix = past == null ? 'past_' : 'past_out_';
@@ -130,6 +160,9 @@ class OnnxSeq2Seq {
       await encHidden.dispose();
       await maskT.dispose();
     }
+    debugPrint('perf: encoder ${encMs}ms, ${generated.length} steps, '
+        'decoder run ${runMs}ms, read+pick ${readMs}ms '
+        '(${usedTopK ? "topk" : "full logits"})');
     return generated;
   }
 

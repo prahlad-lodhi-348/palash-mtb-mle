@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'indic_tokenizer.dart';
+import 'feedback_store.dart';
 import 'model_manager.dart';
 import 'onnx_seq2seq.dart';
 import 'translation_service.dart';
@@ -75,10 +76,26 @@ class HybridTranslationService implements TranslationService {
 
   @override
   Future<TranslationResult> translateHindiToSanthali(String hindi) async {
+    // A native speaker's review beats both the dictionary and the AI.
+    final fb = FeedbackStore.instance;
+    final reviewed = fb.correctionFor(hindi);
+    if (reviewed != null) {
+      return TranslationResult(
+        reviewed,
+        1.0,
+        transliteration: '',
+        unknownWords: const [],
+        isFullPhraseMatch: true,
+        source: 'reviewed',
+      );
+    }
+    if (fb.isRejected(hindi)) return TranslationResult('', 0.0);
     final dictResult = await _dict.translateHindiToSanthali(hindi);
     if (dictResult.isFullyTranslated) return dictResult;
     // Models still downloading: dictionary-only answer, no waiting.
     if (!ModelManager.instance.isComplete) return dictResult;
+    // 1-2 word fragments make the model hallucinate: dictionary only.
+    if (hindi.trim().split(RegExp(r'\s+')).length < 3) return dictResult;
 
     try {
       final sw = Stopwatch()..start();

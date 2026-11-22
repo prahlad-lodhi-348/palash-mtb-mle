@@ -77,6 +77,21 @@ const Map<String, String> _en = {
   'banner_error':
       'Model setup failed. Check your internet connection and tap Retry.',
   'retry': 'Retry',
+  'fb_correct': 'Correct',
+  'fb_wrong': 'Wrong',
+  'fb_fix': 'Write correct Santhali',
+  'fb_title': 'Correct the Santhali translation',
+  'fb_correct_label': 'Correct Santhali (Ol Chiki)',
+  'fb_note_label': 'Note (optional)',
+  'fb_keyboard_tip':
+      'Tip: add the "Santali (Ol Chiki)" keyboard in Gboard to type Ol Chiki. If it is not listed, write it in Devanagari in the note.',
+  'fb_save': 'Save',
+  'fb_saved': 'Feedback saved',
+  'fb_none': 'No feedback to export yet',
+  'fb_exported':
+      '{n} feedback entries copied. Paste them into WhatsApp or Notes to share.',
+  'menu_export': 'Export feedback',
+  'badge_reviewed': '✓ Reviewed',
 };
 
 const Map<String, String> _hi = {
@@ -122,4 +137,19 @@ const Map<String, String> _hi = {
   'banner_error':
       'मॉडल सेटअप नहीं हो सका। इंटरनेट जाँचें और पुनः प्रयास दबाएँ।',
   'retry': 'पुनः प्रयास',
+  'fb_correct': 'सही',
+  'fb_wrong': 'गलत',
+  'fb_fix': 'सही संताली लिखें',
+  'fb_title': 'संताली अनुवाद सुधारें',
+  'fb_correct_label': 'सही संताली (ओल चिकी)',
+  'fb_note_label': 'टिप्पणी (वैकल्पिक)',
+  'fb_keyboard_tip':
+      'सुझाव: ओल चिकी लिखने के लिए Gboard में "Santali (Ol Chiki)" कीबोर्ड जोड़ें। सूची में न हो तो टिप्पणी में देवनागरी में लिखें।',
+  'fb_save': 'सहेजें',
+  'fb_saved': 'प्रतिक्रिया सहेजी गई',
+  'fb_none': 'निर्यात के लिए अभी कोई प्रतिक्रिया नहीं है',
+  'fb_exported':
+      '{n} प्रतिक्रियाएँ कॉपी हुईं। साझा करने के लिए WhatsApp या Notes में पेस्ट करें।',
+  'menu_export': 'प्रतिक्रिया निर्यात करें',
+  'badge_reviewed': '✓ जाँचा गया',
 };

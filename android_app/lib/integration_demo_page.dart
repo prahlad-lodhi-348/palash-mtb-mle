@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'i18n.dart';
+import 'services/feedback_store.dart';
 import 'onnx_test_page.dart';
 import 'tokenizer_test_page.dart';
 import 'services/model_manager.dart';
@@ -18,6 +20,7 @@ class _Segment {
   String devanagari = '';
   String source = 'dict';
   bool pending = true;
+  String verdict = ''; // '', ok, wrong, corrected
   _Segment(this.hindi, this.epoch);
 }
 
@@ -70,6 +73,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
   void initState() {
     super.initState();
     loadSavedLanguage();
+    FeedbackStore.instance.load();
     HybridTranslationService.instance.warmUp(); // download + load in background
     _stt.init().catchError((_) {});
   }
@@ -424,6 +428,125 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     return const SizedBox.shrink();
   }
 
+  Future<void> _sendFeedback(_Segment s, String verdict,
+      {String corrected = '', String note = ''}) async {
+    await FeedbackStore.instance.add(
+      hindi: s.hindi,
+      model: s.santhali,
+      source: s.source,
+      verdict: verdict,
+      corrected: corrected,
+      note: note,
+    );
+    if (!mounted) return;
+    setState(() {
+      s.verdict = verdict;
+      if (verdict == 'corrected') {
+        s.santhali = corrected;
+        s.source = 'reviewed';
+        s.devanagari = translationSpeechText(corrected);
+      } else if (verdict == 'ok') {
+        s.source = 'reviewed';
+      }
+    });
+    _snack(tr('fb_saved'));
+  }
+
+  Future<void> _askCorrection(_Segment s) async {
+    final fixedCtl = TextEditingController(text: s.santhali);
+    final noteCtl = TextEditingController();
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr('fb_title')),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(s.hindi, style: const TextStyle(fontSize: 16)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: fixedCtl,
+                autofocus: true,
+                maxLines: null,
+                style: const TextStyle(
+                    fontSize: 22, fontFamily: 'NotoSansOlChiki'),
+                decoration:
+                    InputDecoration(labelText: tr('fb_correct_label')),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: noteCtl,
+                maxLines: null,
+                decoration: InputDecoration(labelText: tr('fb_note_label')),
+              ),
+              const SizedBox(height: 6),
+              Text(tr('fb_keyboard_tip'),
+                  style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(tr('cancel'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(tr('fb_save'))),
+        ],
+      ),
+    );
+    final fixed = fixedCtl.text.trim();
+    final note = noteCtl.text.trim();
+    if (save == true && fixed.isNotEmpty) {
+      await _sendFeedback(s, 'corrected', corrected: fixed, note: note);
+    }
+  }
+
+  Future<void> _exportFeedback() async {
+    final fs = FeedbackStore.instance;
+    if (fs.entries.isEmpty) {
+      _snack(tr('fb_none'));
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: fs.toCsv()));
+    _snack(tr('fb_exported', {'n': '${fs.entries.length}'}));
+  }
+
+  Widget _fbChip(IconData icon, String label, bool selected,
+      MaterialColor color, VoidCallback onTap) {
+    return ChoiceChip(
+      avatar: Icon(icon, size: 16, color: selected ? Colors.white : color),
+      label: Text(label,
+          style: TextStyle(fontSize: 12, color: selected ? Colors.white : null)),
+      selected: selected,
+      selectedColor: color,
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      onSelected: (_) => onTap(),
+    );
+  }
+
+  Widget _feedbackRow(_Segment s) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          _fbChip(Icons.thumb_up_alt_outlined, tr('fb_correct'),
+              s.verdict == 'ok', Colors.green, () => _sendFeedback(s, 'ok')),
+          _fbChip(Icons.thumb_down_alt_outlined, tr('fb_wrong'),
+              s.verdict == 'wrong', Colors.red,
+              () => _sendFeedback(s, 'wrong')),
+          _fbChip(Icons.edit_note, tr('fb_fix'), s.verdict == 'corrected',
+              Colors.blue, () => _askCorrection(s)),
+        ],
+      ),
+    );
+  }
+
   Widget _card(_Segment s) {
     return Card(
       child: Padding(
@@ -478,10 +601,11 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.amber.shade900))
-                              : Text(tr('badge_dict'),
+                              : Text(tr(s.source == 'reviewed' ? 'badge_reviewed' : 'badge_dict'),
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.green.shade800)),
+                          _feedbackRow(s),
                         ],
                       ],
                     ),
@@ -639,6 +763,10 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                   setState(() => _segments.clear());
                   return;
                 }
+                if (v == 'export') {
+                  _exportFeedback();
+                  return;
+                }
                 final page = v == 'onnx'
                     ? const OnnxTestPage()
                     : const TokenizerTestPage();
@@ -647,6 +775,8 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
               },
               itemBuilder: (_) => [
                 PopupMenuItem(value: 'clear', child: Text(tr('menu_clear'))),
+                PopupMenuItem(
+                    value: 'export', child: Text(tr('menu_export'))),
                 const PopupMenuItem(value: 'onnx', child: Text('ONNX test')),
                 const PopupMenuItem(
                     value: 'tok', child: Text('Tokenizer test')),

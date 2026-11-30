@@ -19,6 +19,8 @@ dependencies:
   flutter_tts: ^4.2.5
   flutter_onnxruntime: ^1.8.5
   record: ^6.2.1
+  flutter_email_sender: ^6.0.3
+  image_picker: ^1.1.2
 dev_dependencies:
   flutter_test:
     sdk: flutter

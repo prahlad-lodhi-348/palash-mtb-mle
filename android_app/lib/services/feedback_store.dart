@@ -3,9 +3,13 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+/// Change this before you give the app to reviewers.
+const String kReviewerPin = '2468';
+
 /// Native-speaker reviews, one JSON per line in feedback.jsonl inside the
-/// app's external files folder (easy to `adb pull`). A reviewed sentence is
-/// answered from its review next time.
+/// app's external files folder (easy to `adb pull`). Each entry carries the
+/// reviewer's name. A reviewed sentence is answered from its review next time,
+/// but only on the phone where the review was made.
 class FeedbackStore {
   FeedbackStore._();
   static final FeedbackStore instance = FeedbackStore._();
@@ -14,22 +18,37 @@ class FeedbackStore {
   final Map<String, String> _approved = {}; // hindi -> Santhali
   final Set<String> _rejected = {};
   final ValueNotifier<int> count = ValueNotifier<int>(0);
+  final ValueNotifier<bool> reviewerMode = ValueNotifier<bool>(false);
+  String reviewerName = '';
   File? _file;
+  File? _cfg;
   bool _loaded = false;
 
   static String _key(String hindi) =>
       hindi.trim().replaceAll(RegExp(r'\s+'), ' ');
 
-  Future<File> _f() async {
-    if (_file != null) return _file!;
+  Future<String> _dir() async {
     final dir = await getExternalStorageDirectory() ??
         await getApplicationSupportDirectory();
-    return _file = File('${dir.path}/feedback.jsonl');
+    return dir.path;
   }
+
+  Future<File> _f() async =>
+      _file ??= File('${await _dir()}/feedback.jsonl');
+  Future<File> _cfgFile() async =>
+      _cfg ??= File('${await _dir()}/reviewer.json');
 
   Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
+    try {
+      final c = await _cfgFile();
+      if (await c.exists()) {
+        final j = jsonDecode(await c.readAsString()) as Map<String, dynamic>;
+        reviewerName = '${j['name'] ?? ''}';
+        reviewerMode.value = j['mode'] == true && reviewerName.isNotEmpty;
+      }
+    } catch (_) {}
     try {
       final f = await _f();
       if (!await f.exists()) return;
@@ -43,6 +62,16 @@ class FeedbackStore {
     } catch (e) {
       debugPrint('feedback load failed: $e');
     }
+  }
+
+  Future<void> setReviewer({required bool on, String? name}) async {
+    if (name != null) reviewerName = name.trim();
+    reviewerMode.value = on && reviewerName.isNotEmpty;
+    try {
+      final c = await _cfgFile();
+      await c.writeAsString(
+          jsonEncode({'mode': reviewerMode.value, 'name': reviewerName}));
+    } catch (_) {}
   }
 
   // Later reviews of the same sentence override earlier ones.
@@ -81,6 +110,7 @@ class FeedbackStore {
   }) async {
     final m = <String, dynamic>{
       'ts': DateTime.now().toIso8601String(),
+      'reviewer': reviewerName,
       'hindi': hindi,
       'model': model,
       'source': source,
@@ -106,10 +136,11 @@ class FeedbackStore {
     }
 
     final b = StringBuffer(
-        'timestamp,hindi,model_output,source,verdict,corrected_santhali,note\n');
+        'timestamp,reviewer,hindi,model_output,source,verdict,corrected_santhali,note\n');
     for (final m in entries) {
       b.writeln([
         m['ts'],
+        m['reviewer'],
         m['hindi'],
         m['model'],
         m['source'],

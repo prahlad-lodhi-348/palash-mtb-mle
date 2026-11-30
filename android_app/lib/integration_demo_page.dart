@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+show Clipboard, ClipboardData, MissingPluginException, PlatformException;
+import 'package:flutter_email_sender/flutter_email_sender.dart';
+import 'package:image_picker/image_picker.dart';
 import 'i18n.dart';
 import 'services/feedback_store.dart';
 import 'onnx_test_page.dart';
 import 'tokenizer_test_page.dart';
-import 'services/model_manager.dart';
+import 'services/model_manager.dart';         
 import 'services/onnx_translation_service.dart';
 import 'services/tts_service.dart';
 import 'services/vosk_stt_service.dart';
@@ -96,11 +99,9 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
 
   // ------------------------------------------------ echo guard (speaker mode)
 
-  bool get _inEchoWindow =>
-      _speaking || DateTime.now().isBefore(_ignoreUntil);
+  bool get _inEchoWindow => _speaking || DateTime.now().isBefore(_ignoreUntil);
 
-  static String _squash(String t) =>
-      t.replaceAll(RegExp(r'[\s,.?!।;:\-]'), '');
+  static String _squash(String t) => t.replaceAll(RegExp(r'[\s,.?!।;:\-]'), '');
 
   /// Dice coefficient on character bigrams, 0..1.
   static double _similarity(String a, String b) {
@@ -178,7 +179,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     }
   }
 
-  // ---------------------------------------------- sentences -> translate
+  // ----------------------------------------------     sentences -> translate
 
   void _onFinal(String text) {
     if (_paused) return;
@@ -187,8 +188,8 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
         debugPrint('mic: ignored while/just after speaking: "$text"');
         return;
       }
-      final recent = DateTime.now().difference(_lastSpokenAt) <
-          const Duration(seconds: 6);
+      final recent =
+          DateTime.now().difference(_lastSpokenAt) < const Duration(seconds: 6);
       if (recent &&
           _lastSpoken.isNotEmpty &&
           _similarity(text, _lastSpoken) >= 0.5) {
@@ -248,7 +249,8 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     _speechList.add(seg);
     while (_speechList.length > _maxSpeechBacklog) {
       final dropped = _speechList.removeAt(0);
-      debugPrint('speech: skipped older sentence (backlog): "${dropped.hindi}"');
+      debugPrint(
+          'speech: skipped older sentence (backlog): "${dropped.hindi}"');
     }
     if (!_speechRunning) _speechLoop();
   }
@@ -278,7 +280,8 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
       final backlog = _speechList.isNotEmpty;
       final rate = (backlog && _speechRate < 0.65) ? 0.65 : _speechRate;
       await _tts.setRate(rate);
-      debugPrint('timing: speech start ${seg.clock.elapsedMilliseconds}ms after '
+      debugPrint(
+          'timing: speech start ${seg.clock.elapsedMilliseconds}ms after '
           'heard${backlog ? " (backlog, fast)" : ""}');
       await _tts.speakTranslation(seg.santhali,
           transliteration: seg.transliteration);
@@ -412,20 +415,68 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
 
   Widget _statusStrip() {
     if (_paused) {
-      return _strip(
-          tr('paused_strip'), Colors.grey.shade300, Colors.black87);
+      return _strip(tr('paused_strip'), Colors.grey.shade300, Colors.black87);
     }
     if (_speaking) {
-      return _strip(
-          tr(_earphoneMode ? 'speaking_strip_mic' : 'speaking_strip'),
-          Colors.teal.shade50,
-          Colors.teal.shade900);
+      return _strip(tr(_earphoneMode ? 'speaking_strip_mic' : 'speaking_strip'),
+          Colors.teal.shade50, Colors.teal.shade900);
     }
     final p = _partial.value;
     if (p.isNotEmpty) {
       return _strip(p, Colors.blue.shade50, Colors.blue.shade900);
     }
     return const SizedBox.shrink();
+  }
+
+  Future<void> _toggleReviewerMode() async {
+    final fs = FeedbackStore.instance;
+    if (fs.reviewerMode.value) {
+      await fs.setReviewer(on: false);
+      if (mounted) setState(() {});
+      _snack(tr('rv_off'));
+      return;
+    }
+    final pinCtl = TextEditingController();
+    final nameCtl = TextEditingController(text: fs.reviewerName);
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr('rv_title')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: pinCtl,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(labelText: tr('rv_pin')),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: nameCtl,
+              decoration: InputDecoration(labelText: tr('rv_name')),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(tr('cancel'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(tr('fb_save'))),
+        ],
+      ),
+    );
+    if (go != true) return;
+    final name = nameCtl.text.trim();
+    if (pinCtl.text.trim() != kReviewerPin || name.isEmpty) {
+      _snack(tr('rv_bad'));
+      return;
+    }
+    await fs.setReviewer(on: true, name: name);
+    if (mounted) setState(() {});
+    _snack(tr('rv_on'));
   }
 
   Future<void> _sendFeedback(_Segment s, String verdict,
@@ -472,8 +523,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                 maxLines: null,
                 style: const TextStyle(
                     fontSize: 22, fontFamily: 'NotoSansOlChiki'),
-                decoration:
-                    InputDecoration(labelText: tr('fb_correct_label')),
+                decoration: InputDecoration(labelText: tr('fb_correct_label')),
               ),
               const SizedBox(height: 8),
               TextField(
@@ -514,12 +564,166 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
     _snack(tr('fb_exported', {'n': '${fs.entries.length}'}));
   }
 
+  Future<void> _openHelp() async {
+    final issueController = TextEditingController();
+    final suggestionController = TextEditingController();
+    XFile? screenshot;
+    String? error;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text(tr('help_title')),
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(tr('help_intro')),
+                  const SizedBox(height: 12),
+                  Text(tr('help_email_label'),
+                      style: Theme.of(context).textTheme.labelMedium),
+                  const SelectableText('lodhiprahlad348@gmail.com'),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: issueController,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      labelText: tr('help_issue'),
+                      hintText: tr('help_issue_hint'),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: suggestionController,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      labelText: tr('help_suggestion'),
+                      hintText: tr('help_suggestion_hint'),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      try {
+                        final selected = await ImagePicker().pickImage(
+                          source: ImageSource.gallery,
+                          requestFullMetadata: false,
+                        );
+                        if (!dialogContext.mounted) return;
+                        if (selected != null) {
+                          setDialogState(() {
+                            screenshot = selected;
+                            error = null;
+                          });
+                        }
+                      } on PlatformException {
+                        if (dialogContext.mounted) {
+                          setDialogState(
+                              () => error = tr('help_screenshot_failed'));
+                        }
+                      } on MissingPluginException {
+                        if (dialogContext.mounted) {
+                          setDialogState(
+                              () => error = tr('help_screenshot_failed'));
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.attach_file),
+                    label: Text(tr('help_attach_screenshot')),
+                  ),
+                  if (screenshot != null)
+                    Row(
+                      children: [
+                        const Icon(Icons.image_outlined, size: 18),
+                        const SizedBox(width: 6),
+                        Expanded(child: Text(screenshot!.name)),
+                        IconButton(
+                          tooltip: tr('help_remove_screenshot'),
+                          onPressed: () =>
+                              setDialogState(() => screenshot = null),
+                          icon: const Icon(Icons.close),
+                        ),
+                      ],
+                    ),
+                  if (error != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      error!,
+                      style:
+                          TextStyle(color: Theme.of(context).colorScheme.error),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(tr('cancel')),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                final issue = issueController.text.trim();
+                final suggestion = suggestionController.text.trim();
+                if (issue.isEmpty && suggestion.isEmpty) {
+                  setDialogState(() => error = tr('help_description_required'));
+                  return;
+                }
+                final body = [
+                  '${tr('help_issue')}:',
+                  issue.isEmpty ? tr('help_not_provided') : issue,
+                  '${tr('help_suggestion')}:',
+                  suggestion.isEmpty ? tr('help_not_provided') : suggestion,
+                ].join('\n\n');
+                try {
+                  await FlutterEmailSender.send(
+                    Email(
+                      recipients: const ['lodhiprahlad348@gmail.com'],
+                      subject: tr('help_subject'),
+                      body: body,
+                      attachmentPaths:
+                          screenshot == null ? [] : [screenshot!.path],
+                    ),
+                  );
+                  if (dialogContext.mounted) {
+                    Navigator.pop(dialogContext);
+                  }
+                } on PlatformException {
+                  if (dialogContext.mounted) {
+                    setDialogState(() => error = tr('help_email_failed'));
+                  }
+                } on MissingPluginException {
+                  if (dialogContext.mounted) {
+                    setDialogState(() => error = tr('help_email_failed'));
+                  }
+                }
+              },
+              icon: const Icon(Icons.email_outlined),
+              label: Text(tr('help_send')),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    issueController.dispose();
+    suggestionController.dispose();
+  }
+
   Widget _fbChip(IconData icon, String label, bool selected,
       MaterialColor color, VoidCallback onTap) {
     return ChoiceChip(
       avatar: Icon(icon, size: 16, color: selected ? Colors.white : color),
       label: Text(label,
-          style: TextStyle(fontSize: 12, color: selected ? Colors.white : null)),
+          style:
+              TextStyle(fontSize: 12, color: selected ? Colors.white : null)),
       selected: selected,
       selectedColor: color,
       showCheckmark: false,
@@ -537,8 +741,11 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
         children: [
           _fbChip(Icons.thumb_up_alt_outlined, tr('fb_correct'),
               s.verdict == 'ok', Colors.green, () => _sendFeedback(s, 'ok')),
-          _fbChip(Icons.thumb_down_alt_outlined, tr('fb_wrong'),
-              s.verdict == 'wrong', Colors.red,
+          _fbChip(
+              Icons.thumb_down_alt_outlined,
+              tr('fb_wrong'),
+              s.verdict == 'wrong',
+              Colors.red,
               () => _sendFeedback(s, 'wrong')),
           _fbChip(Icons.edit_note, tr('fb_fix'), s.verdict == 'corrected',
               Colors.blue, () => _askCorrection(s)),
@@ -565,6 +772,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                 ],
               ),
             ),
+            
             const SizedBox(height: 8),
             if (s.pending)
               const LinearProgressIndicator(minHeight: 2)
@@ -601,11 +809,15 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.amber.shade900))
-                              : Text(tr(s.source == 'reviewed' ? 'badge_reviewed' : 'badge_dict'),
+                              : Text(
+                                  tr(s.source == 'reviewed'
+                                      ? 'badge_reviewed'
+                                      : 'badge_dict'),
                                   style: TextStyle(
                                       fontSize: 11,
                                       color: Colors.green.shade800)),
-                          _feedbackRow(s),
+                          if (FeedbackStore.instance.reviewerMode.value)
+                            _feedbackRow(s),
                         ],
                       ],
                     ),
@@ -763,8 +975,16 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                   setState(() => _segments.clear());
                   return;
                 }
+                if (v == 'reviewer') {
+                  _toggleReviewerMode();
+                  return;
+                }
                 if (v == 'export') {
                   _exportFeedback();
+                  return;
+                }
+                if (v == 'help') {
+                  _openHelp();
                   return;
                 }
                 final page = v == 'onnx'
@@ -776,7 +996,12 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
               itemBuilder: (_) => [
                 PopupMenuItem(value: 'clear', child: Text(tr('menu_clear'))),
                 PopupMenuItem(
-                    value: 'export', child: Text(tr('menu_export'))),
+                    value: 'reviewer',
+                    child: Text(tr(FeedbackStore.instance.reviewerMode.value
+                        ? 'menu_reviewer_off'
+                        : 'menu_reviewer_on'))),
+                PopupMenuItem(value: 'export', child: Text(tr('menu_export'))),
+                PopupMenuItem(value: 'help', child: Text(tr('menu_help'))),
                 const PopupMenuItem(value: 'onnx', child: Text('ONNX test')),
                 const PopupMenuItem(
                     value: 'tok', child: Text('Tokenizer test')),

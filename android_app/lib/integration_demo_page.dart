@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'i18n.dart';
 import 'services/feedback_store.dart';
 import 'onnx_test_page.dart';
+import 'mic_lab_page.dart';
 import 'tokenizer_test_page.dart';
 import 'services/model_manager.dart';         
 import 'services/onnx_translation_service.dart';
@@ -987,6 +988,11 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
                   _openHelp();
                   return;
                 }
+                if (v == 'miclab') {
+                  Navigator.push(context,
+                      MaterialPageRoute(builder: (_) => const MicLabPage()));
+                  return;
+                }
                 final page = v == 'onnx'
                     ? const OnnxTestPage()
                     : const TokenizerTestPage();
@@ -995,6 +1001,7 @@ class _IntegrationDemoPageState extends State<IntegrationDemoPage> {
               },
               itemBuilder: (_) => [
                 PopupMenuItem(value: 'clear', child: Text(tr('menu_clear'))),
+                const PopupMenuItem(value: 'miclab', child: Text('Mic lab (test)')),
                 PopupMenuItem(
                     value: 'reviewer',
                     child: Text(tr(FeedbackStore.instance.reviewerMode.value
